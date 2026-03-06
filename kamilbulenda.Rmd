@@ -1,0 +1,442 @@
+---
+title: "Analiza strategii obsługi połączeń w Contact Center"
+subtitle: "Podejście wielokryterialne z użyciem metody PROMETHEE II"
+author: "Kamil Bulenda"
+date: "`r format(Sys.time(), '%d %B %Y')`"
+output:
+  word_document : default
+lang: pl
+---
+
+```{r setup, include=FALSE}
+# konfiguracja globalna dla fragmentów kodu
+knitr::opts_chunk$set(echo = FALSE, message = FALSE, warning = FALSE, fig.align = 'center')
+
+# wczytanie potrzebnych bibliotek
+library(dplyr)
+library(janitor)
+library(PROMETHEE)
+library(knitr)
+library(ggplot2)
+library(fmsb)
+library(corrplot)
+library(gridExtra)
+```
+
+# Streszczenie
+
+Celem mojego projektu było znalezienie najlepszego sposobu na przydzielanie połączeń telefonicznych w centrum obsługi klienta (Contact Center). Użyłem do tego metody PROMETHEE II, która pomaga podejmować decyzje, gdy trzeba wziąć pod uwagę wiele różnych celów naraz. Porównałem sześć różnych pomysłów na to, jak kierować połączenia do agentów. Każdą strategię oceniłem na podstawie **rozbudowanego zestawu ośmiu wskaźników**, uwzględniających nie tylko wydajność i satysfakcję, ale także stabilność pracy i rygorystyczną ocenę jakości.
+
+**Co wyszło z analizy?** Z moich obliczeń wynika, że najlepiej postawić na **Strategię nr 5, czyli Zrównoważoną**. To podejście, które wybiera agentów dobrych we wszystkim po trochu, okazało się ogólnie najlepszym kompromisem w tym bardziej złożonym modelu.
+
+**Główne wnioski:**
+
+1.  **Strategia S5 (Zrównoważona)** okazała się najlepszym wyborem w podstawowym scenariuszu wagowym.
+2.  Sprawdziłem też, co by było, gdyby zmienić priorytety. Okazało się, że **strategia S5 jest niesamowicie stabilna** i wygrywa w każdym scenariuszu. 
+3.  Inne strategie, np. skupione tylko na produktywności (S4), też mogą być dobre, ale raczej jako chwilowe rozwiązania.
+
+W dalszej części raportu opisuję, jak doszedłem do tych wniosków, pokazuję kod i wykresy oraz zastanawiam się, co można by w przyszłości zrobić jeszcze lepiej.
+
+# Wprowadzenie
+
+## O co chodzi w projekcie?
+
+Każda firma, która ma infolinię, chce, żeby działała ona jak najlepiej. To, do którego konsultanta (agenta) trafi dzwoniący klient, ma ogromne znaczenie. Wpływa to na to, jak długo klient czeka, czy będzie zadowolony i czy jego problem zostanie rozwiązany od razu.
+
+Celem tego projektu było znalezienie takiego sposobu przydzielania połączeń, który będzie najlepszy z możliwych. Chciałem użyć danych, żeby sprawdzić, która strategia zarządzania kolejką połączeń przyniesie firmie najwięcej korzyści.
+
+## Problem do rozwiązania
+
+Główny problem to wybór jednej z sześciu strategii. Każda ma inny cel - jedna ma skracać czas oczekiwania, inna dbać o zadowolenie klienta. To trudne, bo:
+
+* Często te cele są ze sobą sprzeczne (np. jeśli agent ma być bardzo miły i dokładny, to pewnie obsłuży klienta wolniej).
+* Każdy agent jest inny - ma inne doświadczenie i umiejętności.
+
+Żeby sobie z tym poradzić, wybrałem metodę PROMETHEE II, która jest stworzona do rozwiązywania właśnie takich wielokryterialnych problemów decyzyjnych.
+
+# Pierwsze spojrzenie na dane (EDA)
+
+Zanim zacząłem budować modele, musiałem dobrze poznać dane, z którymi pracowałem.
+
+```{r data-loading}
+# wczytanie i przygotowanie danych
+data <- read.csv2("dane_cc.csv", dec = ",", sep = ";") %>%
+  clean_names()
+```
+
+## Jak wyglądają dane?
+
+Mój zbiór danych miał `r nrow(data)` wierszy (każdy to jedno połączenie) i `r ncol(data)` kolumn.
+
+```{r data-summary, echo=FALSE}
+# sprawdzenie typów kolumn
+str(data)
+# podstawowe statystyki dla danych numerycznych
+summary(data %>% select_if(is.numeric))
+```
+
+## W jakich sprawach dzwonili klienci?
+
+```{r categorical-plots, echo=FALSE, fig.width=10, fig.height=5}
+# wykres dla Typu Sprawy (topic)
+p1 <- ggplot(data, aes(x = topic, fill = topic)) +
+  geom_bar(show.legend = FALSE) +
+  geom_text(stat='count', aes(label=..count..), vjust=-0.5) +
+  labs(title = "Rozkład połączeń wg Tematu (Topic)", x = "Temat", y = "Liczba połączeń") +
+  theme_minimal() +
+  theme(axis.text.x = element_text(angle = 45, hjust = 1))
+
+# wykres dla Wyniku Połączenia (resolved)
+p2 <- ggplot(data, aes(x = resolved, fill = resolved)) +
+  geom_bar(show.legend = FALSE) +
+  geom_text(stat='count', aes(label=..count..), vjust=-0.5) +
+  labs(title = "Rozkład połączeń wg Wyniku (Resolved)", x = "Wynik Połączenia", y = "Liczba połączeń") +
+  theme_minimal()
+
+# ułożenie wykresów obok siebie
+gridExtra::grid.arrange(p1, p2, ncol = 2)
+```
+
+## Czy wskaźniki są ze sobą powiązane?
+
+```{r correlation-plot, echo=FALSE, fig.width=8, fig.height=8}
+# agregacja KPI per agent do analizy korelacji
+agent_kpis_corr <- data %>%
+  group_by(agent) %>%
+  summarise(
+    Satysfakcja = mean(satisfaction_rating, na.rm = TRUE),
+    FCR = mean(is_fcr, na.rm = TRUE),
+    Czas_Obslugi = mean(total_handle_time, na.rm = TRUE),
+    Zmiennosc_Obslugi = sd(total_handle_time, na.rm = TRUE),
+    Produktywnosc = 3600 / mean(total_handle_time, na.rm = TRUE),
+    Rygorystyczna_Jakosc = mean(strict_quality_score, na.rm=TRUE)
+  ) %>%
+  na.omit()
+
+# obliczenie macierzy korelacji
+cor_matrix <- cor(select(agent_kpis_corr, -agent), use = "complete.obs")
+
+# wizualizacja macierzy korelacji
+corrplot(cor_matrix, method = "color", type = "upper", order = "hclust",
+         addCoef.col = "black", tl.col = "black", tl.srt = 45,
+         title = "Macierz korelacji między wskaźnikami KPI agentów", mar=c(0,0,1,0))
+```
+
+# Zdefiniowanie problemu
+
+## Moje pomysły na strategie (alternatywy)
+
+Porównałem sześć różnych strategii:
+
+* **S1: Jak najkrótszy czas oczekiwania**
+* **S2: Jak najwyższa satysfakcja klienta**
+* **S3: Jak najwyższy FCR**
+* **S4: Jak największa produktywność**
+* **S5: Strategia zrównoważona**
+* **S6: Specjaliści od różnych spraw**
+
+## Kryteria oceny
+
+Oceniłem strategie na podstawie ośmiu kryteriów:
+
+1.  **Średni czas oczekiwania** (min, waga: 0.15)
+2.  **Średni czas obsługi** (min, waga: 0.10)
+3.  **Poziom satysfakcji klienta** (max, waga: 0.15)
+4.  **Wskaźnik FCR** (max, waga: 0.15)
+5.  **Rygorystyczny Wynik Jakości** (max, waga: 0.15)
+6.  **Zmienność Czasu Obsługi** (min, waga: 0.10)
+7.  **Produktywność agentów** (max, waga: 0.10)
+8.  **Wykorzystanie zasobów** (max, waga: 0.05)
+
+# Obliczenia i symulacja
+
+## Jak działa symulacja?
+
+Przyjąłem scenariusz, że **70% połączeń trafi do najlepszych agentów** (zgodnie z daną strategią), a **30% do pozostałych**.
+
+## Kod w R i macierz decyzyjna
+
+```{r define-strategies-and-matrix, echo=TRUE}
+# obliczenie średnich wyników dla każdego agenta
+agent_profiles <- data %>%
+  group_by(agent) %>%
+  summarise(
+    sr_czas_oczekiwania = mean(speed_of_answer_in_seconds, na.rm = TRUE),
+    sr_czas_obslugi = mean(total_handle_time, na.rm = TRUE),
+    sr_satysfakcja = mean(satisfaction_rating, na.rm = TRUE),
+    wskaznik_fcr = mean(is_fcr, na.rm = TRUE),
+    produktywnosc = 3600 / mean(total_handle_time, na.rm = TRUE),
+    rygorystyczna_jakosc = mean(strict_quality_score, na.rm = TRUE),
+    zmiennosc_obslugi = sd(total_handle_time, na.rm = TRUE),
+    .groups = 'drop'
+  )
+
+# obsługa przypadku, gdy agent ma 1 połączenie (sd zwraca NA)
+agent_profiles$zmiennosc_obslugi[is.na(agent_profiles$zmiennosc_obslugi)] <- 0
+
+# grupy agentów dla strategii S1-S4
+s1_agents <- agent_profiles %>% arrange(sr_czas_oczekiwania) %>% head(8) %>% pull(agent)
+s2_agents <- agent_profiles %>% arrange(desc(sr_satysfakcja)) %>% head(8) %>% pull(agent)
+s3_agents <- agent_profiles %>% arrange(desc(wskaznik_fcr)) %>% head(8) %>% pull(agent)
+s4_agents <- agent_profiles %>% arrange(desc(produktywnosc)) %>% head(8) %>% pull(agent)
+
+# strategia S5: agenci zrównoważeni
+balanced_agents_ranks <- agent_profiles %>%
+  mutate(
+    rank_czas_ocz = rank(sr_czas_oczekiwania),
+    rank_czas_obs = rank(sr_czas_obslugi),
+    rank_satysf = rank(-sr_satysfakcja),
+    rank_fcr = rank(-wskaznik_fcr),
+    rank_prod = rank(-produktywnosc),
+    rank_sqs = rank(-rygorystyczna_jakosc),
+    rank_vol = rank(zmiennosc_obslugi)
+  ) %>%
+  rowwise() %>%
+  mutate(rank_total = sum(c(rank_czas_ocz, rank_czas_obs, rank_satysf, rank_fcr, rank_prod, rank_sqs, rank_vol))) %>%
+  ungroup() %>%
+  arrange(rank_total)
+
+s5_agents <- balanced_agents_ranks %>% head(8) %>% pull(agent)
+
+# strategia S6: agenci-specjaliści
+specialist_agents <- data %>%
+  group_by(topic, agent) %>%
+  summarise(liczba_polaczen = n(), .groups = 'drop') %>%
+  group_by(topic) %>%
+  slice_max(order_by = liczba_polaczen, n = 2) %>%
+  ungroup()
+s6_agents <- unique(specialist_agents$agent)
+
+# lista strategii do analizy
+strategies <- list(
+  S1_MinCzasOczekiwania = s1_agents,
+  S2_MaxSatysfakcja = s2_agents,
+  S3_MaxFCR = s3_agents,
+  S4_MaxProduktywnosc = s4_agents,
+  S5_Zbalansowana = s5_agents,
+  S6_Specjalisci = s6_agents
+)
+
+# funkcja do symulacji wyników strategii (model 70/30)
+calculate_strategy_kpis_simulated <- function(preferred_agents, all_data, all_agents_profiles) {
+  
+  group_pref <- all_data %>% filter(agent %in% preferred_agents)
+  group_other <- all_data %>% filter(!agent %in% preferred_agents)
+  
+  calculate_kpis <- function(df) {
+    if (nrow(df) == 0) return(rep(NA, 7))
+    c(
+      mean(df$speed_of_answer_in_seconds, na.rm = TRUE),
+      mean(df$total_handle_time, na.rm = TRUE),
+      mean(df$satisfaction_rating, na.rm = TRUE),
+      mean(df$is_fcr, na.rm = TRUE) * 100,
+      mean(df$strict_quality_score, na.rm = TRUE) * 100,
+      sd(df$total_handle_time, na.rm = TRUE),
+      3600 / mean(df$total_handle_time, na.rm = TRUE)
+    )
+  }
+  
+  kpi_pref <- calculate_kpis(group_pref)
+  kpi_other <- calculate_kpis(group_other)
+  
+  if (!any(is.na(kpi_pref)) && !any(is.na(kpi_other))) {
+    final_kpi <- 0.7 * kpi_pref + 0.3 * kpi_other
+  } else if (!any(is.na(kpi_pref))) {
+    final_kpi <- kpi_pref
+  } else if (!any(is.na(kpi_other))) {
+    final_kpi <- kpi_other
+  } else {
+    final_kpi <- rep(0, 7)
+  }
+  
+  u <- (length(unique(group_pref$agent)) / nrow(all_agents_profiles)) * 100
+  
+  return(c(final_kpi, u))
+}
+
+# stworzenie finalnej macierzy decyzyjnej
+final_decision_matrix <- t(sapply(strategies, calculate_strategy_kpis_simulated, data, agent_profiles))
+colnames(final_decision_matrix) <- c("Śr. czas oczekiwania", "Śr. czas obsługi", "Śr. satysfakcja", "Wskaźnik FCR (%)", "Rygoryst. Jakość (%)", "Zmienność Obsługi", "Produktywność", "Wykorzystanie zasobów (%)")
+
+# wyświetlenie macierzy decyzyjnej
+kable(final_decision_matrix,
+      caption = "Macierz decyzyjna: Wyniki strategii dla każdego kryterium (model 70/30).",
+      digits = 2,
+      align = 'c')
+```
+
+## Jak strategie wyglądają na tle siebie?
+
+```{r radar-plot, echo=FALSE, fig.width=8, fig.height=8}
+# przygotowanie danych do wykresu radarowego
+radar_data <- as.data.frame(final_decision_matrix)
+
+# funkcja do normalizacji danych (skalowanie 0-1)
+normalize_radar <- function(x) {
+  if(all(is.na(x))) return(rep(0.5, length(x)))
+  if (max(x, na.rm = TRUE) == min(x, na.rm = TRUE)) {
+    return(rep(0.5, length(x)))
+  }
+  return((x - min(x, na.rm = TRUE)) / (max(x, na.rm = TRUE) - min(x, na.rm = TRUE)))
+}
+
+radar_data_norm <- as.data.frame(lapply(radar_data, normalize_radar), check.names = FALSE)
+
+# odwrócenie wartości dla kryteriów typu 'min' (im mniej, tym lepiej)
+radar_data_norm$`Śr. czas oczekiwania` <- 1 - radar_data_norm$`Śr. czas oczekiwania`
+radar_data_norm$`Śr. czas obsługi` <- 1 - radar_data_norm$`Śr. czas obsługi`
+radar_data_norm$`Zmienność Obsługi` <- 1 - radar_data_norm$`Zmienność Obsługi`
+
+# dodanie wierszy max i min dla skali wykresu
+plot_data_for_radar <- rbind(rep(1, ncol(radar_data_norm)), rep(0, ncol(radar_data_norm)), radar_data_norm)
+rownames(plot_data_for_radar) <- c("Max", "Min", "S1", "S2", "S3", "S4", "S5", "S6")
+strategy_colors <- c("#D55E00", "#56B4E9", "#009E73", "#F0E442", "#0072B2", "#CC79A7")
+
+# generowanie wykresu radarowego
+radarchart(plot_data_for_radar,
+           pcol = strategy_colors, plwd = 2, plty = 1,
+           cglcol = "grey", cglty = 1, axislabcol = "grey", caxislabels = seq(0, 1, 0.25), cglwd = 0.8,
+           vlcex = 0.8,
+           title = "Porównanie strategii na wykresie radarowym (wyniki znormalizowane)")
+
+# dodanie legendy do wykresu
+legend(x="topright", legend = rownames(plot_data_for_radar)[-c(1,2)], fill=strategy_colors, bty = "n", pch=20, pt.cex=2)
+```
+
+# Analiza PROMETHEE II
+
+## Ustawienia metody
+
+W metodzie PROMETHEE trzeba zdefiniować kilka rzeczy: wagi (już mam), kierunek preferencji (min/max - też mam) oraz tzw. funkcje preferencji i progi. Dla wszystkich kryteriów użyłem funkcji preferencji typu **"V-shape"**. Mówi ona, że im większa jest różnica w wynikach między dwiema strategiami, tym silniejsza staje się preferencja jednej nad drugą. Dodatkowo, zdefiniowałem dwa kluczowe progi: **próg obojętności (q)**, poniżej którego różnice są ignorowane, oraz **próg silnej preferencji (p)**, powyżej którego jedna strategia jest już zdecydowanie lepsza. Na potrzeby tej analizy przyjąłem, że próg obojętności to 10% rozpiętości wyników dla danego kryterium, a próg silnej preferencji to 25%.
+
+```{r promethee-run, echo=FALSE}
+# definicja wag i kierunków optymalizacji
+weights <- c(0.15, 0.10, 0.15, 0.15, 0.15, 0.10, 0.10, 0.05)
+min_max <- c("min", "min", "max", "max", "max", "min", "max", "max")
+preference_f <- rep("V-shape", 8)
+
+# obliczenie progów na podstawie rozpiętości danych
+data_ranges <- apply(final_decision_matrix, 2, function(x) max(x, na.rm=TRUE) - min(x, na.rm=TRUE))
+data_ranges[is.na(data_ranges)] <- 1
+data_ranges[data_ranges == 0] <- 1 
+indifference_t <- data_ranges * 0.1
+preference_t <- data_ranges * 0.25
+
+# przygotowanie macierzy z parametrami dla funkcji PROMETHEE
+num_alternatives <- nrow(final_decision_matrix)
+num_criteria <- ncol(final_decision_matrix)
+Weights_m <- matrix(weights, nrow = num_alternatives, ncol = num_criteria, byrow = TRUE)
+Min_Max_m <- matrix(min_max, nrow = num_alternatives, ncol = num_criteria, byrow = TRUE)
+PreferenceF_m <- matrix(preference_f, nrow = num_alternatives, ncol = num_criteria)
+PreferenceT_m <- matrix(preference_t, nrow = num_alternatives, ncol = num_criteria, byrow = TRUE)
+IndifferenceT_m <- matrix(indifference_t, nrow = num_alternatives, ncol = num_criteria, byrow = TRUE)
+S_Gauss_m <- matrix(0, nrow = num_alternatives, ncol = num_criteria)
+
+# uruchomienie analizy PROMETHEE
+prom_results <- PROMETHEE(
+  dataset = final_decision_matrix,
+  Weights = Weights_m, Min_Max = Min_Max_m, PreferenceF = PreferenceF_m,
+  PreferenceT = PreferenceT_m, IndifferenceT = IndifferenceT_m, S_Gauss = S_Gauss_m
+)
+```
+
+## Wyniki i ranking
+
+```{r promethee-results-table}
+# przygotowanie ramki danych z wynikami PROMETHEE
+results_df <- data.frame(
+  Strategia = rownames(final_decision_matrix),
+  Przeplyw_Pozytywny_Phi_plus = prom_results$PROMETHEE1[,1],
+  Przeplyw_Negatywny_Phi_minus = prom_results$PROMETHEE1[,2],
+  Przeplyw_Netto_Phi = prom_results$PROMETHEE2[,1]
+) %>% arrange(desc(Przeplyw_Netto_Phi))
+results_df$Ranking <- 1:nrow(results_df)
+
+# wyświetlenie tabeli z rankingiem
+kable(results_df, caption = "Ranking strategii na podstawie analizy PROMETHEE II.", digits = 4, align = 'c')
+```
+
+## Wizualizacja wyników
+
+```{r final-plot, fig.cap="Wykres przepływów netto PROMETHEE II dla moich strategii."}
+# wykres słupkowy z rankingiem strategii
+ggplot(results_df, aes(x = reorder(Strategia, -Przeplyw_Netto_Phi), y = Przeplyw_Netto_Phi, fill = Strategia)) +
+  geom_col(show.legend = FALSE, width = 0.7) +
+  geom_text(aes(label = round(Przeplyw_Netto_Phi, 3)), vjust = -0.5, size = 3.5) +
+  labs(title = "Ranking strategii dystrybucji połączeń (Scenariusz Bazowy)",
+       x = "Strategia", y = "Przepływ netto (Phi)") +
+  theme_minimal(base_size = 12) +
+  theme(axis.text.x = element_text(angle = 45, hjust = 1))
+```
+
+# Analiza wrażliwości
+
+## Scenariusze z różnymi wagami
+
+```{r sensitivity-analysis-table, echo=FALSE}
+# tabela z definicjami scenariuszy wagowych
+scenarios_table <- data.frame(
+  Kryterium = c("Śr. czas oczekiwania", "Śr. czas obsługi", "Śr. satysfakcja", "Wskaźnik FCR", "Rygoryst. Jakość", "Zmienność Obsługi", "Produktywność", "Wykorzystanie zasobów"),
+  Bazowy = c(0.15, 0.10, 0.15, 0.15, 0.15, 0.10, 0.10, 0.05),
+  Fokus_na_Czas = c(0.30, 0.30, 0.05, 0.05, 0.05, 0.15, 0.05, 0.05),
+  Fokus_na_Jakość = c(0.05, 0.05, 0.25, 0.25, 0.25, 0.05, 0.05, 0.05),
+  Fokus_na_Wydajność = c(0.05, 0.15, 0.05, 0.05, 0.05, 0.15, 0.30, 0.20),
+  Wszystko_Równo_Ważne = rep(1/8, 8)
+)
+kable(scenarios_table, caption="Scenariusze wagowe użyte w analizie wrażliwości.", align='c', digits=3)
+```
+
+
+## Co pokazała analiza?
+
+```{r sensitivity-analysis, echo=FALSE}
+# definicja wag dla każdego scenariusza
+scenarios <- list(
+  Bazowy = c(0.15, 0.10, 0.15, 0.15, 0.15, 0.10, 0.10, 0.05),
+  Fokus_Czas = c(0.30, 0.30, 0.05, 0.05, 0.05, 0.15, 0.05, 0.05),
+  Fokus_Jakość = c(0.05, 0.05, 0.25, 0.25, 0.25, 0.05, 0.05, 0.05),
+  Fokus_Wydajność = c(0.05, 0.15, 0.05, 0.05, 0.05, 0.15, 0.30, 0.20),
+  Równomierny = rep(1/8, 8)
+)
+
+# lista do przechowywania wyników
+sensitivity_results_list <- list()
+
+# pętla obliczająca rankingi dla wszystkich scenariuszy
+for (scenario_name in names(scenarios)) {
+  current_weights <- scenarios[[scenario_name]]
+  
+  Weights_m_sens <- matrix(current_weights, nrow = num_alternatives, ncol = num_criteria, byrow = TRUE)
+  
+  prom_sens <- PROMETHEE(
+    dataset = final_decision_matrix,
+    Weights = Weights_m_sens, Min_Max = Min_Max_m, PreferenceF = PreferenceF_m,
+    PreferenceT = PreferenceT_m, IndifferenceT = IndifferenceT_m, S_Gauss = S_Gauss_m
+  )
+  
+  sensitivity_results_list[[scenario_name]] <- rank(-prom_sens$PROMETHEE2[,1], ties.method = "min")
+}
+
+# przygotowanie i wyświetlenie tabeli z wynikami analizy wrażliwości
+sensitivity_df <- as.data.frame(sensitivity_results_list)
+rownames(sensitivity_df) <- rownames(final_decision_matrix)
+colnames(sensitivity_df)[colnames(sensitivity_df) == 'Równomierny'] <- 'Wszystko_Równo_Ważne'
+
+kable(sensitivity_df, caption = "Wyniki analizy wrażliwości - która strategia wygrywa przy różnych wagach?", align = 'c')
+```
+
+**Co z tego wynika?**
+
+* **Strategia S5 (Zrównoważona)** jest bardzo solidna. Wygrywa w scenariuszu bazowym, a także wtedy, gdy liczy się czas, wydajność oraz gdy wszystkie kryteria są tak samo ważne.
+* Warto podkreślić niskie różnice pomiędzy środkiem rankingu, te strategie mogą być dobrymi tymczasowymi alternatywami.
+* Dodatkowo widać, że **Strategia S6 (Specjaliści)** wypada źle w porównaniu do reszty, i lepiej szukać bardziej stabilnych alternatyw.
+
+# Co z tego wynika i co proponuję?
+
+## Główne wnioski
+
+Wyniki analizy wskazują, że w przyjętym scenariuszu bazowym, **najkorzystniejszą opcją jest strategia S5: Zrównoważona**. Uzyskuje ona najwyższy przepływ netto ($\Phi$), co świadczy o jej ogólnej przewadze nad pozostałymi alternatywami. 
+
+## Moja propozycja
+
+Na podstawie przeprowadzonej analizy, **proponuję wdrożyć Strategię S5 (Zrównoważoną)** jako podstawowy model dystrybucji połączeń. Zapewni to dobry kompromis między szybkością obsługi, jej jakością i ogólną wydajnością. W sytuacjach, gdy absolutnym priorytetem staje się jakość obsługi, można rozważyć tymczasowe przełączenie się na **Strategię S2 (Maksymalizacja Satysfakcji)** lub na **Strategię S3 (Maksymalizacja FCR)**.
